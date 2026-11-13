@@ -154,6 +154,8 @@ void sent_host_make_rx_hal(sent_host_rx_hal_t* impl, sent_rx_hal_t* out_hal) {
     out_hal->stop_rx = host_rx_stop;
     out_hal->poll_timestamps_us = host_rx_poll;
     out_hal->set_data_nibbles = NULL;
+    out_hal->set_sync_min_us = NULL;
+    out_hal->ticks_per_us = 1U;
 }
 
 /* sent_tx_start_fn: mark running. */

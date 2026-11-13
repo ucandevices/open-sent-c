@@ -37,10 +37,16 @@ typedef struct {
     uint8_t short_active;
     uint8_t short_bit_count;
     uint16_t short_bits;
+    uint8_t short_crc_seed;    /* CRC start value for short messages (0x03 = recommended) */
+    uint8_t short_crc_legacy;  /* non-zero: J2716 legacy CRC for short messages */
 } sent_slow_channel_t;
 
 void sent_slow_channel_init(sent_slow_channel_t* ctx);
 void sent_slow_channel_reset(sent_slow_channel_t* ctx);
+/* Select the 4-bit CRC used to check Short Serial Messages.  It must match the
+ * transmitter's frame CRC (J2716 5.4.2).  Default after init: seed 0x03,
+ * recommended algorithm.  Not changed by sent_slow_channel_reset(). */
+void sent_slow_channel_set_crc(sent_slow_channel_t* ctx, uint8_t init_seed, bool legacy);
 
 bool sent_slow_channel_process_status(sent_slow_channel_t* ctx,
                                       uint8_t status_nibble,

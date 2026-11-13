@@ -31,6 +31,15 @@ void sent_slow_channel_init(sent_slow_channel_t* ctx) {
         return;
     }
     memset(ctx, 0, sizeof(*ctx));
+    ctx->short_crc_seed = 0x03U;  /* J2716 recommended CRC */
+}
+
+void sent_slow_channel_set_crc(sent_slow_channel_t* ctx, uint8_t init_seed, bool legacy) {
+    if (ctx == NULL) {
+        return;
+    }
+    ctx->short_crc_seed = (uint8_t)(init_seed & 0x0FU);
+    ctx->short_crc_legacy = legacy ? 1U : 0U;
 }
 
 void sent_slow_channel_reset(sent_slow_channel_t* ctx) {
@@ -177,7 +186,11 @@ static bool short_process(sent_slow_channel_t* ctx,
         (uint8_t)(data >> 4U),
         (uint8_t)(data & 0x0FU),
     };
-    uint8_t computed_crc = sent_crc4_j2716(crc_nibbles, 3U, SENT_CRC_MODE_DATA_ONLY, 0U, 0x05U);
+    /* J2716 5.2.4.1 / 5.4.2: the short message uses the same 4-bit CRC
+     * implementation as the frame checksum of the transmitter. */
+    uint8_t computed_crc = (ctx->short_crc_legacy != 0U)
+        ? sent_crc4_j2716_legacy(crc_nibbles, 3U, SENT_CRC_MODE_DATA_ONLY, 0U)
+        : sent_crc4_j2716(crc_nibbles, 3U, SENT_CRC_MODE_DATA_ONLY, 0U, ctx->short_crc_seed);
     short_reset_receive(ctx);
 
     if (computed_crc != rx_crc) {

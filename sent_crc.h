@@ -16,13 +16,30 @@ extern "C" {
 
 /* Compute a 4-bit CRC over data_nibbles using the SAE J2716 algorithm.
  * mode controls whether the status nibble is mixed in before the data.
- * init_seed: 0x05 for legacy, 0x03 for the APR2016 recommendation.
+ * The register is advanced as crc = T[crc ^ nibble], so init_seed 0x03 yields
+ * the J2716 recommended CRC (seed 0101 plus trailing zero nibble, 5.4.2.2).
+ * init_seed 0x05 is a non-standard variant seen on some sensors; it is NOT
+ * the J2716 legacy CRC — use sent_crc4_j2716_legacy() for that.
  * Returns the 4-bit CRC result (0x0–0xF). */
 uint8_t sent_crc4_j2716(const uint8_t* data_nibbles,
                         size_t nibble_count,
                         sent_crc_mode_t mode,
                         uint8_t status_nibble,
                         uint8_t init_seed);
+
+/* SAE J2716 legacy CRC (5.4.2.1, FEB2008 and older): seed 0101, no trailing
+ * zero nibble.  Returns the 4-bit CRC result (0x0–0xF). */
+uint8_t sent_crc4_j2716_legacy(const uint8_t* data_nibbles,
+                               size_t nibble_count,
+                               sent_crc_mode_t mode,
+                               uint8_t status_nibble);
+
+/* Frame CRC using the algorithm selected by config (crc_legacy, crc_init_seed,
+ * crc_mode).  Shared by encoder and decoder. */
+uint8_t sent_crc4_frame(const sent_config_t* config,
+                        uint8_t status_nibble,
+                        const uint8_t* data_nibbles,
+                        size_t nibble_count);
 
 /* Compute the SAE J2716 Enhanced Serial Message 6-bit CRC.
  * message_bits contains the 24 ESM CRC input bits in receive order, MSB-first:

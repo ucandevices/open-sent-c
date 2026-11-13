@@ -47,11 +47,10 @@ bool sent_build_intervals_ticks(const sent_frame_t* frame,
         out_intervals_ticks[w++] = (uint16_t)(SENT_NIBBLE_OFFSET + nibble);
     }
 
-    uint8_t crc = sent_crc4_j2716(frame->data_nibbles,
-                                  frame->data_nibbles_count,
-                                  config->crc_mode,
+    uint8_t crc = sent_crc4_frame(config,
                                   frame->status,
-                                  config->crc_init_seed);
+                                  frame->data_nibbles,
+                                  frame->data_nibbles_count);
     out_intervals_ticks[w++] = (uint16_t)(SENT_NIBBLE_OFFSET + crc);
 
     if (pause_ticks > 0U) {

@@ -11,6 +11,7 @@ static sent_config_t make_valid_config(void) {
     c.min_tick_x10_us = 25;
     c.max_tick_x10_us = 35;
     c.crc_init_seed = 0x05;
+    c.crc_legacy = false;
     return c;
 }
 
