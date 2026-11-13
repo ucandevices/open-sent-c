@@ -38,8 +38,8 @@ sync (56 ticks) │ status (4b) │ data×N (1–6 nibbles) │ CRC (4b) │ pau
 
 Each nibble is encoded as `ticks = value + 12`, so a nibble pulse is
 12–27 ticks. CRC is 4-bit J2716 (`sent_crc.h`); `sent_config_t` selects
-`DATA_ONLY` vs `STATUS_AND_DATA` and seed `0x03` (APR2016) vs `0x05`
-(legacy).
+`DATA_ONLY` vs `STATUS_AND_DATA` and seed `0x03` (J2716 recommended) vs `0x05` (a variant found on some
+sensors); the J2716 legacy CRC of FEB2008 is selected with `crc_legacy`.
 
 **Encode** (`sent_encoder.h`) — `sent_frame_t` →
 `sent_build_intervals_ticks()` → tick array →
@@ -120,7 +120,8 @@ logic independent of the physical tick period:
 
 - **`sent_crc`** — SAE J2716 CRC-4 (polynomial 0x0D). Supports both
   `DATA_ONLY` and `STATUS_AND_DATA` modes and configurable init seeds
-  (0x05 legacy / 0x03 APR2016).
+  (0x03 = J2716 recommended, 0x05 = field variant) plus the J2716 legacy
+  CRC (`sent_crc4_j2716_legacy`, `crc_legacy`).
 - **`sent_encoder`** — `sent_frame_t` → tick-interval array →
   absolute µs timestamps. Used by both the HAL TX path and test fixtures.
 - **`sent_decoder`** — absolute µs timestamps → `sent_frame_t`. Tolerates
@@ -148,15 +149,12 @@ Falling edge (hardware)
    │
    ▼ ISR
 sent_stm32f042_rx_on_capture_edge_isr()
-   │  convert raw counter → µs (Q12 fixed-point, no division)
-   │  sync detection: long interval resets batch, seeds ts[0]
-   │  accumulate active_timestamps_us[]
-   │  when batch full → push to ready ring buffer
+   │  store the raw 32-bit capture value in the edge ring
    ▼ main loop
-sent_rx_hal_t.poll_timestamps_us()   ← dequeue one batch
+sent_rx_hal_t.poll_timestamps_us()   ← dequeue raw edges (unit: 1/ticks_per_us µs)
    │
-   ▼
-sent_decode_from_timestamps_us()     ← protocol layer
+   ▼  application: slide a window of data_nibbles + 4 edges over the stream
+sent_decode_from_timestamps()        ← protocol layer, full timer resolution
    │
    ▼
 sent_frame_t                         ← application

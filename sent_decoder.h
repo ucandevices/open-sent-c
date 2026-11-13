@@ -25,7 +25,24 @@ typedef enum {
     SENT_DECODE_SHAPE_ERROR = 3,  /* sync was valid but nibble intervals were out of range */
 } sent_decode_status_t;
 
-/* Decode one SENT frame from an array of absolute falling-edge timestamps [us].
+/* Decode one SENT frame from an array of absolute falling-edge timestamps.
+ * units_per_us is the timestamp resolution in counts per microsecond (>= 1);
+ * pass the raw capture-timer counts and its MHz clock to avoid the rounding
+ * loss of a microsecond conversion (at a 3 µs tick, 1 µs is a third of a tick).
+ * Timestamps may wrap (free-running 32-bit counter).
+ * timestamp_count must be at least data_nibbles + 4 (sync + status + data + CRC + 1).
+ * out_status is set even when the function returns false (worst-case error code).
+ * Returns true and populates out_frame on success.  On SENT_DECODE_CRC_ERROR
+ * out_frame holds the nibbles, received CRC and tick time of the last candidate
+ * that failed the CRC. */
+bool sent_decode_from_timestamps(const sent_config_t* config,
+                                 const uint32_t* timestamps,
+                                 size_t timestamp_count,
+                                 uint32_t units_per_us,
+                                 sent_frame_t* out_frame,
+                                 sent_decode_status_t* out_status);
+
+/* Same as sent_decode_from_timestamps() with 1 µs timestamp resolution.
  * timestamp_count must be at least data_nibbles + 4 (sync + status + data + CRC + 1).
  * out_status is set even when the function returns false (worst-case error code).
  * Returns true and populates out_frame on success. */

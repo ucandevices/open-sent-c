@@ -81,7 +81,7 @@ static void test_short_serial_decodes(void) {
     uint8_t id = 0x6U;
     uint8_t data = 0xA5U;
     uint8_t nibbles[3] = {id, 0x0AU, 0x05U};
-    uint8_t crc = sent_crc4_j2716(nibbles, 3U, SENT_CRC_MODE_DATA_ONLY, 0U, 0x05U);
+    uint8_t crc = sent_crc4_j2716(nibbles, 3U, SENT_CRC_MODE_DATA_ONLY, 0U, 0x03U);
     uint16_t bits = (uint16_t)(((uint16_t)id << 12U) | ((uint16_t)data << 4U) | crc);
 
     for (uint8_t i = 0U; i < 15U; ++i) {
@@ -95,9 +95,46 @@ static void test_short_serial_decodes(void) {
     TEST_ASSERT_EQ(msg.data, data);
 }
 
+/* Feed one short serial message whose CRC was built by crc_of(). */
+static bool feed_short(sent_slow_channel_t* ctx, uint8_t crc, sent_slow_message_t* msg) {
+    uint16_t bits = (uint16_t)((0x6U << 12U) | (0xA5U << 4U) | crc);
+    bool done = false;
+    for (uint8_t i = 0U; i < 16U; ++i) {
+        uint8_t bit = (uint8_t)((bits >> (15U - i)) & 1U);
+        done = sent_slow_channel_process_status(ctx, status_from_bits(bit, (i == 0U) ? 1U : 0U), msg);
+    }
+    return done;
+}
+
+static void test_short_serial_crc_follows_configuration(void) {
+    const uint8_t nibbles[3] = {0x6U, 0xAU, 0x5U};
+    uint8_t rec = sent_crc4_j2716(nibbles, 3U, SENT_CRC_MODE_DATA_ONLY, 0U, 0x03U);
+    uint8_t var = sent_crc4_j2716(nibbles, 3U, SENT_CRC_MODE_DATA_ONLY, 0U, 0x05U);
+    uint8_t leg = sent_crc4_j2716_legacy(nibbles, 3U, SENT_CRC_MODE_DATA_ONLY, 0U);
+    sent_slow_channel_t ctx;
+    sent_slow_message_t msg;
+
+    sent_slow_channel_init(&ctx);                 /* default: recommended CRC */
+    TEST_ASSERT_TRUE(feed_short(&ctx, rec, &msg));
+    TEST_ASSERT_FALSE(feed_short(&ctx, var, &msg));
+
+    sent_slow_channel_set_crc(&ctx, 0x05U, false);
+    TEST_ASSERT_TRUE(feed_short(&ctx, var, &msg));
+    TEST_ASSERT_FALSE(feed_short(&ctx, rec, &msg));
+
+    sent_slow_channel_set_crc(&ctx, 0x05U, true);
+    sent_slow_channel_reset(&ctx);                /* reset must keep the CRC choice */
+    TEST_ASSERT_TRUE(feed_short(&ctx, leg, &msg));
+    TEST_ASSERT_EQ(msg.message_id, 0x6U);
+    TEST_ASSERT_EQ(msg.data, 0xA5U);
+
+    sent_slow_channel_set_crc(NULL, 0x03U, false);   /* tolerated */
+}
+
 void run_sent_slow_channel_tests(void);
 void run_sent_slow_channel_tests(void) {
     TEST_RUN(test_esm12_decodes_mlx_default_shape);
     TEST_RUN(test_esm12_crc_error_is_discarded);
     TEST_RUN(test_short_serial_decodes);
+    TEST_RUN(test_short_serial_crc_follows_configuration);
 }

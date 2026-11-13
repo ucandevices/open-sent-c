@@ -62,6 +62,47 @@ static void test_crc_masks_seed_to_4_bits(void) {
     TEST_ASSERT_EQ(crc, 0x05);
 }
 
+/* SAE J2716 APR2016, Appendix B.1: example data nibbles and checksums. */
+static const uint8_t k_j2716_rows[6][6] = {
+    {5, 3, 14, 5, 3, 14}, {7, 4, 8, 7, 4, 8}, {4, 10, 12, 4, 10, 12},
+    {7, 8, 15, 7, 8, 15}, {9, 1, 13, 9, 1, 13}, {0, 0, 0, 0, 0, 0},
+};
+
+static void test_crc_recommended_matches_j2716_table_b1_2(void) {
+    static const uint8_t expected[6] = {15, 3, 10, 5, 6, 5};
+    for (int i = 0; i < 6; ++i) {
+        TEST_ASSERT_EQ(sent_crc4_j2716(k_j2716_rows[i], 6, SENT_CRC_MODE_DATA_ONLY, 0, 0x03), expected[i]);
+    }
+}
+
+static void test_crc_legacy_matches_j2716_table_b1_1(void) {
+    static const uint8_t expected[6] = {12, 5, 3, 15, 10, 15};
+    for (int i = 0; i < 6; ++i) {
+        TEST_ASSERT_EQ(sent_crc4_j2716_legacy(k_j2716_rows[i], 6, SENT_CRC_MODE_DATA_ONLY, 0), expected[i]);
+    }
+}
+
+static void test_crc_legacy_status_mode_and_null_data(void) {
+    /* seed 5 -> T[5] = 3, XOR status 0x4 = 7; no data nibbles follow */
+    TEST_ASSERT_EQ(sent_crc4_j2716_legacy(NULL, 0, SENT_CRC_MODE_STATUS_AND_DATA, 0x04), 0x07);
+    TEST_ASSERT_EQ(sent_crc4_j2716_legacy(NULL, 0, SENT_CRC_MODE_DATA_ONLY, 0x04), 0x05);
+}
+
+static void test_crc_frame_selects_algorithm(void) {
+    sent_config_t c;
+    c.data_nibbles = 6;
+    c.crc_mode = SENT_CRC_MODE_DATA_ONLY;
+    c.order = SENT_NIBBLE_ORDER_MSB_FIRST;
+    c.pause_pulse_enabled = false;
+    c.min_tick_x10_us = 25;
+    c.max_tick_x10_us = 35;
+    c.crc_init_seed = 0x03;
+    c.crc_legacy = false;
+    TEST_ASSERT_EQ(sent_crc4_frame(&c, 0, k_j2716_rows[1], 6), 3);
+    c.crc_legacy = true;
+    TEST_ASSERT_EQ(sent_crc4_frame(&c, 0, k_j2716_rows[1], 6), 5);
+}
+
 void run_sent_crc_tests(void);
 void run_sent_crc_tests(void) {
     TEST_RUN(test_crc_data_only_known_vector);
@@ -73,4 +114,8 @@ void run_sent_crc_tests(void) {
     TEST_RUN(test_crc_status_high_bit_xor_path);
     TEST_RUN(test_crc_masks_input_nibbles);
     TEST_RUN(test_crc_masks_seed_to_4_bits);
+    TEST_RUN(test_crc_recommended_matches_j2716_table_b1_2);
+    TEST_RUN(test_crc_legacy_matches_j2716_table_b1_1);
+    TEST_RUN(test_crc_legacy_status_mode_and_null_data);
+    TEST_RUN(test_crc_frame_selects_algorithm);
 }

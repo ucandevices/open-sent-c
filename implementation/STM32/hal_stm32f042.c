@@ -8,117 +8,25 @@
 #error "src/hal_stm32f042.c requires SENT_HAL_STM32F042 to be enabled."
 #endif
 
-#define TICKS_TO_US_Q12_SCALE 4096000000U  /* (1_000_000 << 12) */
+#define RX_RING_MASK ((uint8_t)(SENT_STM32F042_RX_RING_SIZE - 1U))
 
-static uint8_t queue_next_idx(uint8_t idx, uint8_t depth) {
-    uint8_t next = (uint8_t)(idx + 1U);
-    return (next >= depth) ? 0U : next;
-}
-
-/* Convert timer ticks to microseconds using Q12 fixed-point multiply (no division in ISR).
- * @param hal    RX HAL instance (carries fractional accumulator state)
- * @param ticks  delta timer ticks since last edge [timer clock ticks]
- * @return       delta time [us] */
-__attribute__((always_inline))
-static inline uint32_t rx_ticks_to_us_no_div(sent_stm32f042_rx_hal_t* hal, uint32_t ticks) {
-    SENT_ASSERT(hal != NULL);
-    if (ticks == 0U || hal->ticks_to_us_mul_q12 == 0U) {
-        return 0U;
-    }
-
-    uint32_t mul_q12 = hal->ticks_to_us_mul_q12;
-    uint32_t max_delta = hal->ticks_to_us_max_delta;
-    uint32_t frac_q12 = hal->ticks_to_us_frac_q12;
-    uint32_t us = 0U;
-
-    while (ticks > max_delta) {
-        uint32_t scaled = (max_delta * mul_q12) + frac_q12;
-        us += (scaled >> 12U);
-        frac_q12 = (scaled & 0x0FFFU);
-        ticks -= max_delta;
-    }
-
-    uint32_t scaled = (ticks * mul_q12) + frac_q12;
-    us += (scaled >> 12U);
-    hal->ticks_to_us_frac_q12 = (scaled & 0x0FFFU);
-    return us;
-}
-
-/* Move the active timestamp buffer into the ready queue (called from ISR context).
- * @param hal  RX HAL instance with active_timestamps_us filled */
-static void rx_push_active_batch_from_isr(sent_stm32f042_rx_hal_t* hal) {
-    SENT_ASSERT(hal != NULL);
-    if (hal->active_count == 0U) {
-        return;
-    }
-
-    uint8_t head = hal->ready_head;
-    uint8_t tail = hal->ready_tail;
-    uint8_t next_head = queue_next_idx(head, hal->config.ready_queue_depth);
-
-    if (next_head == tail) {
-        hal->dropped_batches++;
-        hal->active_count = 0U;
-        return;
-    }
-
-    sent_stm32f042_rx_batch_t* slot = &hal->ready_batches[head];
-    slot->count = hal->active_count;
-    for (uint8_t i = 0U; i < hal->active_count; ++i) {
-        slot->timestamps_us[i] = hal->active_timestamps_us[i];
-    }
-
-    /* Retain the last captured edge as ts[0] for the next batch.
-     * After a push, the SENT bus is idle for ~99 ms (inter-frame gap) and
-     * the very next edge is the sync-end of the next frame.  If active_count
-     * were reset to 0 here, the sync detection guard (active_count > 0) would
-     * fail on that sync-end, placing it at ts[0] instead of ts[1] and
-     * permanently misaligning every subsequent batch.  With active_count=1,
-     * sync detection fires correctly and aligns the batch on the next frame. */
-    hal->active_timestamps_us[0] = hal->active_timestamps_us[hal->active_count - 1U];
-    hal->active_count = 1U;
-    hal->ready_head = next_head;
-}
-
-/* Start STM32 RX HAL: validate config, compute Q12 multiplier, reset state.
+/* Start STM32 RX HAL: validate config, empty the edge ring.
  * @param context  sent_stm32f042_rx_hal_t pointer
  * @return         true if config is valid and HAL started */
 static bool stm32_rx_start(void* context) {
     sent_stm32f042_rx_hal_t* hal = (sent_stm32f042_rx_hal_t*)context;
     SENT_ASSERT(hal != NULL);
 
-    if (hal->config.timer_clock_hz == 0U ||
-        hal->config.capture_batch_size == 0U ||
-        hal->config.capture_batch_size > SENT_STM32F042_RX_MAX_BATCH_SIZE ||
-        hal->config.ready_queue_depth == 0U ||
-        hal->config.ready_queue_depth > SENT_STM32F042_RX_MAX_READY_BATCHES) {
+    /* Timestamps are raw timer counts, so the clock must be a whole number of MHz. */
+    if (hal->config.timer_clock_hz < 1000000U ||
+        (hal->config.timer_clock_hz % 1000000U) != 0U) {
         return false;
     }
 
-    hal->ready_head = 0U;
-    hal->ready_tail = 0U;
-    hal->dropped_batches = 0U;
-
-    hal->overflow_count = 0U;
-    hal->last_counter_ticks = 0U;
-    hal->last_timestamp_us = 0U;
-    hal->ticks_to_us_frac_q12 = 0U;
-    /*
-     * Q12 fixed-point conversion:
-     * us ~= ticks * ((1_000_000 << 12) / timer_clock_hz)
-     * Division is done once at start, not in ISR.
-     */
-    hal->ticks_to_us_mul_q12 = (TICKS_TO_US_Q12_SCALE + (hal->config.timer_clock_hz / 2U)) /
-                               hal->config.timer_clock_hz;
-    if (hal->ticks_to_us_mul_q12 == 0U) {
-        hal->ticks_to_us_mul_q12 = 1U;
-    }
-    hal->ticks_to_us_max_delta = UINT32_MAX / hal->ticks_to_us_mul_q12;
-    if (hal->ticks_to_us_max_delta == 0U) {
-        hal->ticks_to_us_max_delta = 1U;
-    }
-    hal->active_count = 0U;
-
+    hal->running = false;            /* keep the ISR out while the ring is reset */
+    hal->head = 0U;
+    hal->tail = 0U;
+    hal->dropped_edges = 0U;
     hal->running = true;
     return true;
 }
@@ -131,43 +39,36 @@ static void stm32_rx_stop(void* context) {
     hal->running = false;
 }
 
-/* Dequeue next ready timestamp batch from RX queue (called from main loop).
+/* Dequeue captured edges from the ring (called from main loop).
  * @param context               sent_stm32f042_rx_hal_t pointer
- * @param out_timestamps_us     [out] array of edge timestamps [us]
+ * @param out_timestamps        [out] array of edge timestamps [timer counts]
  * @param inout_timestamp_count [in] max capacity, [out] actual count
- * @return                      true if a batch was dequeued */
+ * @return                      true if at least one edge was dequeued */
 static bool stm32_rx_poll(void* context,
-                          uint32_t* out_timestamps_us,
+                          uint32_t* out_timestamps,
                           size_t* inout_timestamp_count) {
     sent_stm32f042_rx_hal_t* hal = (sent_stm32f042_rx_hal_t*)context;
-    SENT_ASSERT(hal != NULL && out_timestamps_us != NULL && inout_timestamp_count != NULL);
+    SENT_ASSERT(hal != NULL && out_timestamps != NULL && inout_timestamp_count != NULL);
     if (!hal->running) {
         return false;
     }
 
-    uint8_t tail = hal->ready_tail;
-    uint8_t head = hal->ready_head;
-    if (tail == head) {
-        return false;
+    size_t capacity = *inout_timestamp_count;
+    size_t n = 0U;
+    uint8_t tail = hal->tail;
+    uint8_t head = hal->head;        /* single snapshot: ISR may advance it meanwhile */
+    while (tail != head && n < capacity) {
+        out_timestamps[n++] = hal->edges[tail];
+        tail = (uint8_t)((tail + 1U) & RX_RING_MASK);
     }
-
-    sent_stm32f042_rx_batch_t* batch = &hal->ready_batches[tail];
-    uint8_t batch_count = batch->count;
-    if (*inout_timestamp_count < batch_count) {
-        return false;
-    }
-
-    for (uint8_t i = 0U; i < batch_count; ++i) {
-        out_timestamps_us[i] = batch->timestamps_us[i];
-    }
-    *inout_timestamp_count = batch_count;
-    hal->ready_tail = queue_next_idx(tail, hal->config.ready_queue_depth);
-    return true;
+    hal->tail = tail;
+    *inout_timestamp_count = n;
+    return n > 0U;
 }
 
-/* Initialize STM32 RX HAL with timer configuration (NULL config uses 48 MHz defaults).
+/* Initialize STM32 RX HAL with timer configuration (NULL config uses 48 MHz).
  * @param hal     pointer to RX HAL instance
- * @param config  timer config (clock_hz [Hz], autoreload, batch_size, queue_depth) */
+ * @param config  timer config (clock_hz [Hz]) */
 void sent_stm32f042_rx_hal_init(sent_stm32f042_rx_hal_t* hal,
                                 const sent_stm32f042_rx_config_t* config) {
     SENT_ASSERT(hal != NULL);
@@ -176,34 +77,11 @@ void sent_stm32f042_rx_hal_init(sent_stm32f042_rx_hal_t* hal,
         hal->config = *config;
     } else {
         hal->config.timer_clock_hz = 48000000U;
-        hal->config.timer_autoreload = 0xFFFFU;
-        hal->config.capture_batch_size = SENT_STM32F042_RX_MAX_BATCH_SIZE;
-        hal->config.ready_queue_depth = SENT_STM32F042_RX_MAX_READY_BATCHES;
-        hal->config.sync_min_us = 0U;
     }
+    hal->head = 0U;
+    hal->tail = 0U;
+    hal->dropped_edges = 0U;
     hal->running = false;   /* gates the ISR; start_rx() resets all runtime state */
-}
-
-/* Update capture_batch_size when data_nibbles changes.
- * Safe to call from main context while RX is running: uint8_t writes are atomic
- * on Cortex-M0 and the ISR will pick up the new size on the next edge.
- * Resets active_count to discard any partial batch built with the old size. */
-static void stm32_rx_set_data_nibbles(void* context, uint8_t data_nibbles) {
-    sent_stm32f042_rx_hal_t* hal = (sent_stm32f042_rx_hal_t*)context;
-    SENT_ASSERT(hal != NULL);
-    hal->config.capture_batch_size = (uint8_t)(data_nibbles + 4U);
-    hal->active_count = 0U;
-}
-
-/* Update sync-detection threshold.  Safe to call while RX is running: uint32_t
- * writes are atomic on Cortex-M0 and the ISR reads the new value on the next
- * edge.  Resets active_count to discard any partial batch aligned to the old
- * threshold. */
-static void stm32_rx_set_sync_min_us(void* context, uint32_t sync_min_us) {
-    sent_stm32f042_rx_hal_t* hal = (sent_stm32f042_rx_hal_t*)context;
-    SENT_ASSERT(hal != NULL);
-    hal->config.sync_min_us = sync_min_us;
-    hal->active_count = 0U;
 }
 
 /* Wire STM32 RX HAL implementation into the generic RX HAL interface.
@@ -216,75 +94,44 @@ void sent_stm32f042_make_rx_hal(sent_stm32f042_rx_hal_t* impl, sent_rx_hal_t* ou
     out_hal->start_rx = stm32_rx_start;
     out_hal->stop_rx = stm32_rx_stop;
     out_hal->poll_timestamps_us = stm32_rx_poll;
-    out_hal->set_data_nibbles = stm32_rx_set_data_nibbles;
-    out_hal->set_sync_min_us = stm32_rx_set_sync_min_us;
+    out_hal->set_data_nibbles = NULL;    /* framing is done downstream on raw edges */
+    out_hal->set_sync_min_us = NULL;
+    out_hal->ticks_per_us = (impl != NULL) ? (impl->config.timer_clock_hz / 1000000U) : 1U;
 }
 
-/* ISR handler: process a captured falling-edge counter value, convert to timestamp.
+/* ISR handler: store one captured falling-edge counter value.
  *
- * Sync detection (when config.sync_min_us > 0):
- *   A SENT sync pulse (56 ticks) is much longer than any data nibble (12-27 ticks).
- *   When the interval from the previous edge to this edge is >= sync_min_us AND there
- *   are already edges in the active batch, the previous edge was the sync falling-edge.
- *   We discard the partial batch and restart it with that sync edge as timestamp[0].
- *
- *   If two consecutive long intervals arrive (long pause then sync), the second
- *   long interval re-fires sync detection and corrects the alignment automatically.
+ * The capture timer must be a free-running 32-bit counter (ARR = 0xFFFFFFFF),
+ * so no overflow bookkeeping is needed: consumers difference consecutive
+ * values modulo 2^32.  Frame alignment is NOT done here; the raw edge stream
+ * is handed to the main loop, which finds frames by structure (sync pulse
+ * followed by the configured number of valid nibbles and a matching CRC).
  *
  * @param hal               RX HAL instance
- * @param captured_counter  raw 16-bit timer capture register value [timer ticks] */
+ * @param captured_counter  raw 32-bit timer capture register value [timer counts] */
 void sent_stm32f042_rx_on_capture_edge_isr(sent_stm32f042_rx_hal_t* hal,
-                                            uint16_t captured_counter) {
+                                            uint32_t captured_counter) {
     SENT_ASSERT(hal != NULL);
     if (!hal->running) {
         return;
     }
 
-    uint32_t period = (uint32_t)hal->config.timer_autoreload + 1U;
-    uint64_t counter_ticks = ((uint64_t)hal->overflow_count * period) + captured_counter;
-
-    uint32_t delta_ticks = (uint32_t)(counter_ticks - hal->last_counter_ticks);
-    hal->last_counter_ticks = counter_ticks;
-
-    uint32_t prev_timestamp_us = hal->last_timestamp_us;
-    hal->last_timestamp_us += rx_ticks_to_us_no_div(hal, delta_ticks);
-
-    /* Sync detection: long interval => previous edge was the sync start.
-     * Reset the batch and seed it with that sync edge (prev_timestamp_us). */
-    if (hal->config.sync_min_us > 0U &&
-        hal->active_count > 0U &&
-        (hal->last_timestamp_us - prev_timestamp_us) >= hal->config.sync_min_us) {
-        hal->active_count = 0U;
-        hal->active_timestamps_us[0] = prev_timestamp_us;
-        hal->active_count = 1U;
-    }
-
-    if (hal->active_count < hal->config.capture_batch_size &&
-        hal->active_count < SENT_STM32F042_RX_MAX_BATCH_SIZE) {
-        hal->active_timestamps_us[hal->active_count++] = hal->last_timestamp_us;
-    }
-
-    if (hal->active_count >= hal->config.capture_batch_size) {
-        rx_push_active_batch_from_isr(hal);
-    }
-}
-
-/* ISR handler: increment overflow counter on timer period rollover.
- * @param hal  RX HAL instance */
-void sent_stm32f042_rx_on_overflow_isr(sent_stm32f042_rx_hal_t* hal) {
-    SENT_ASSERT(hal != NULL);
-    if (!hal->running) {
+    uint8_t head = hal->head;
+    uint8_t next = (uint8_t)((head + 1U) & RX_RING_MASK);
+    if (next == hal->tail) {
+        hal->dropped_edges++;        /* main loop too slow: edge lost */
         return;
     }
-    hal->overflow_count++;
+    hal->edges[head] = captured_counter;
+    hal->head = next;
 }
 
-/* Return the number of timestamp batches dropped due to full ready queue.
+/* Return the number of edges dropped because the ring was full.
  * @param hal  RX HAL instance
- * @return     dropped batch count */
-uint32_t sent_stm32f042_rx_dropped_batches(const sent_stm32f042_rx_hal_t* hal) {
+ * @return     dropped edge count since start_rx() */
+uint32_t sent_stm32f042_rx_dropped_edges(const sent_stm32f042_rx_hal_t* hal) {
     SENT_ASSERT(hal != NULL);
-    return hal->dropped_batches;
+    return hal->dropped_edges;
 }
 
 /* Start STM32 TX HAL: reset state.

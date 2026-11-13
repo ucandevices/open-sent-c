@@ -46,7 +46,15 @@ typedef struct {
     bool pause_pulse_enabled;        /* whether the encoder should append a pause pulse */
     uint16_t min_tick_x10_us;        /* minimum valid tick period [0.1-µs units] */
     uint16_t max_tick_x10_us;        /* maximum valid tick period [0.1-µs units] */
-    uint8_t crc_init_seed;           /* 0x03 = APR2016 recommended, 0x05 = legacy */
+    /* Start value of the nibble-wise CRC (crc = T[crc ^ nibble]).
+     *   0x03 = SAE J2716 recommended CRC (JAN2010 and later; equals seed 0101
+     *          plus the standard's trailing zero nibble).
+     *   0x05 = non-standard variant used by some sensors in the field.
+     * Ignored when crc_legacy is set. */
+    uint8_t crc_init_seed;
+    /* true = SAE J2716 legacy CRC (FEB2008 and older, section 5.4.2.1):
+     * seed 0101, no trailing zero nibble. */
+    bool crc_legacy;
 } sent_config_t;
 
 /* Decoded or to-be-encoded SENT frame. */

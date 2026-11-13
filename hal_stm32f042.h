@@ -1,12 +1,14 @@
 /* STM32F042 HAL backend for SENT RX and TX.
  *
- * RX: a TIMx input-capture ISR calls sent_stm32f042_rx_on_capture_edge_isr()
- *     on each falling edge; overflow events call sent_stm32f042_rx_on_overflow_isr().
- *     The main loop drains completed batches via the poll_timestamps_us HAL hook.
+ * RX: a 32-bit free-running TIMx input-capture ISR calls
+ *     sent_stm32f042_rx_on_capture_edge_isr() on each FALLING edge (J2716
+ *     measures falling edge to falling edge).  Raw counter values are queued
+ *     in a ring; the main loop drains them via the poll_timestamps_us HAL hook
+ *     and performs frame alignment and decoding at full timer resolution.
  *
  * TX: the main loop calls submit_frame which pre-expands the frame into a flat
  *     toggle-interval array.  The platform layer (sent_app.c) then uses DMA to
- *     reload the timer ARR on each update, with OC toggle mode driving the pin.
+ *     reload the timer ARR on each update, with PWM mode driving the pin.
  *     sent_stm32f042_tx_pop_next_interval_ticks_from_isr() is retained for
  *     ISR-driven platforms that do not use DMA. */
 #ifndef SENT_HAL_STM32F042_H
@@ -22,50 +24,24 @@
 extern "C" {
 #endif
 
-#define SENT_STM32F042_RX_MAX_BATCH_SIZE    SENT_MAX_TIMESTAMPS      /* timestamps per batch (13) */
-#define SENT_STM32F042_RX_MAX_READY_BATCHES 3U                       /* ISR→main ring-buffer depth */
+#define SENT_STM32F042_RX_RING_SIZE         64U                      /* ISR->main edge ring; power of two */
 #define SENT_STM32F042_TX_MAX_INTERVALS     SENT_MAX_INTERVALS        /* tick intervals per frame */
 #define SENT_STM32F042_TX_MAX_TOGGLES       (SENT_MAX_INTERVALS * 2U) /* 2 toggle edges per interval */
 
 /* Compile-time configuration passed to sent_stm32f042_rx_hal_init(). */
 typedef struct {
-    uint32_t timer_clock_hz;         /* input-capture timer frequency [Hz] */
-    uint16_t timer_autoreload;       /* timer ARR value (determines overflow period) */
-    uint8_t capture_batch_size;      /* edges per batch; max SENT_STM32F042_RX_MAX_BATCH_SIZE (13) */
-    uint8_t ready_queue_depth;       /* ISR→main ring depth; max SENT_STM32F042_RX_MAX_READY_BATCHES */
-    /* Sync-detection threshold [µs].  When a captured interval is >= this value
-     * and active_count > 0, the current partial batch is discarded and a fresh
-     * batch is started with the preceding edge (the sync falling-edge) as
-     * timestamp[0].  Set to 0 to disable.
-     * For MLX90377 at 3 µs tick: sync = 168 µs, max nibble = 81 µs → use 100 µs.
-     * If two consecutive long intervals occur (long pause then sync), the second
-     * long interval re-fires and corrects the alignment automatically. */
-    uint32_t sync_min_us;
+    uint32_t timer_clock_hz;         /* input-capture timer frequency [Hz]; whole MHz */
 } sent_stm32f042_rx_config_t;
 
-/* One completed timestamp batch passed from ISR to main loop. */
-typedef struct {
-    uint32_t timestamps_us[SENT_STM32F042_RX_MAX_BATCH_SIZE];
-    uint8_t count;
-} sent_stm32f042_rx_batch_t;
-
-/* Runtime state for the STM32F042 RX HAL.  ISR and main-loop fields are
- * split by volatility: volatile for ISR-written counters, plain for main-only. */
+/* Runtime state for the STM32F042 RX HAL.  Single-producer (capture ISR) /
+ * single-consumer (main loop) ring of raw capture values. */
 typedef struct {
     sent_stm32f042_rx_config_t config;
-    volatile uint32_t overflow_count;          /* incremented by overflow ISR */
-    volatile uint32_t dropped_batches;         /* ready queue was full at push time */
-    uint64_t last_counter_ticks;               /* absolute tick count at last edge */
-    uint32_t last_timestamp_us;                /* accumulated timestamp [us] */
-    uint32_t ticks_to_us_mul_q12;              /* Q12 fixed-point multiplier (computed at start) */
-    uint32_t ticks_to_us_frac_q12;             /* Q12 fractional accumulator */
-    uint32_t ticks_to_us_max_delta;            /* largest tick chunk that won't overflow mul_q12 */
-    uint32_t active_timestamps_us[SENT_STM32F042_RX_MAX_BATCH_SIZE];  /* edges being accumulated */
-    sent_stm32f042_rx_batch_t ready_batches[SENT_STM32F042_RX_MAX_READY_BATCHES];  /* ring buffer */
-    volatile uint8_t ready_head;               /* ISR writes here */
-    volatile uint8_t ready_tail;               /* main loop reads here */
-    uint8_t active_count;                      /* edges in the active buffer */
-    bool running;                              /* gates ISR processing */
+    uint32_t edges[SENT_STM32F042_RX_RING_SIZE];  /* raw timer counts at each falling edge */
+    volatile uint8_t head;                     /* ISR writes here */
+    volatile uint8_t tail;                     /* main loop reads here */
+    volatile uint32_t dropped_edges;           /* ring was full at capture time */
+    volatile bool running;                     /* gates ISR processing */
 } sent_stm32f042_rx_hal_t;
 
 /* Compile-time configuration passed to sent_stm32f042_tx_hal_init(). */
@@ -98,14 +74,12 @@ void sent_stm32f042_make_rx_hal(sent_stm32f042_rx_hal_t* impl, sent_rx_hal_t* ou
 /* Populate out_hal with STM32 TX function pointers backed by impl. */
 void sent_stm32f042_make_tx_hal(sent_stm32f042_tx_hal_t* impl, sent_tx_hal_t* out_hal);
 
-/* Call from the input-capture ISR on each falling edge with the raw counter value. */
+/* Call from the input-capture ISR on each falling edge with the raw 32-bit
+ * counter value of a free-running (ARR = 0xFFFFFFFF) timer. */
 void sent_stm32f042_rx_on_capture_edge_isr(sent_stm32f042_rx_hal_t* hal,
-                                            uint16_t captured_counter);
-/* Call from the timer overflow (update) ISR to extend the 16-bit counter to 64-bit. */
-void sent_stm32f042_rx_on_overflow_isr(sent_stm32f042_rx_hal_t* hal);
-/* Returns the number of timestamp batches lost because the ready queue was full. */
-uint32_t sent_stm32f042_rx_dropped_batches(const sent_stm32f042_rx_hal_t* hal);
-
+                                            uint32_t captured_counter);
+/* Returns the number of edges lost because the ring was full. */
+uint32_t sent_stm32f042_rx_dropped_edges(const sent_stm32f042_rx_hal_t* hal);
 /* Pop the next interval for ISR-driven TX platforms (not used in DMA mode). */
 bool sent_stm32f042_tx_pop_next_interval_ticks_from_isr(sent_stm32f042_tx_hal_t* hal,
                                                          uint16_t* out_interval_ticks);

@@ -1,5 +1,6 @@
 #include "test.h"
 
+#include "sent/sent_crc.h"
 #include "sent/sent_decoder.h"
 #include "sent/sent_encoder.h"
 #include "sent/sent_protocol.h"
@@ -13,6 +14,7 @@ static sent_config_t make_config(uint8_t nibbles) {
     c.min_tick_x10_us = 25;
     c.max_tick_x10_us = 35;
     c.crc_init_seed = 0x05;
+    c.crc_legacy = false;
     return c;
 }
 
@@ -230,6 +232,7 @@ static void test_decode_tolerance_exceeded_shape_error(void) {
     c.min_tick_x10_us = 20;
     c.max_tick_x10_us = 20;
     c.crc_init_seed = 0x05;
+    c.crc_legacy = false;
 
     uint32_t ts[SENT_MAX_TIMESTAMPS] = {0};
     uint32_t t = 0;
@@ -294,6 +297,7 @@ static void test_decode_pause_diff_above_tolerance(void) {
     c.min_tick_x10_us = 20;
     c.max_tick_x10_us = 20;
     c.crc_init_seed = 0x05;
+    c.crc_legacy = false;
     sent_frame_t f = make_frame(&c);
     uint32_t ts[SENT_MAX_TIMESTAMPS];
     size_t ts_count = 0;
@@ -369,6 +373,104 @@ static void test_decode_failure_null_out_status(void) {
     TEST_ASSERT_FALSE(sent_decode_from_timestamps_us(&c, ts, ts_count, &f, NULL));
 }
 
+/* Build timestamps in units of 1/units_per_us µs for an arbitrary tick time
+ * [ns], starting at an arbitrary counter value (may wrap). */
+static size_t fine_timestamps(const sent_config_t* c, const sent_frame_t* f,
+                              uint16_t pause_ticks, uint32_t tick_ns, uint32_t units_per_us,
+                              uint32_t start, uint32_t* ts) {
+    uint16_t intervals[SENT_MAX_INTERVALS];
+    size_t n = 0;
+    if (!sent_build_intervals_ticks(f, c, pause_ticks, intervals, &n)) return 0;
+    uint64_t t_ns = 0;
+    ts[0] = start;
+    for (size_t i = 0; i < n; ++i) {
+        t_ns += (uint64_t)intervals[i] * tick_ns;
+        ts[i + 1] = start + (uint32_t)((t_ns * units_per_us + 500U) / 1000U);
+    }
+    return n + 1;
+}
+
+static void test_decode_fine_resolution_off_nominal_tick(void) {
+    /* 2.56 µs and 3.1 µs ticks lose frames with 1 µs timestamps; at 48 counts
+     * per µs every nibble value must decode. */
+    static const uint32_t ticks_ns[] = {2560, 2900, 3100, 3600, 90000};
+    for (size_t k = 0; k < sizeof(ticks_ns) / sizeof(ticks_ns[0]); ++k) {
+        sent_config_t c = make_config(6);
+        c.crc_init_seed = 0x03;
+        c.min_tick_x10_us = 20;
+        c.max_tick_x10_us = 1130;
+        sent_frame_t f = make_frame(&c);
+        f.data_nibbles[0] = 0x0; f.data_nibbles[1] = 0xF; f.data_nibbles[2] = 0x7;
+        f.data_nibbles[3] = 0x8; f.data_nibbles[4] = 0xF; f.data_nibbles[5] = 0x0;
+        f.status = 0xA;
+        uint32_t ts[SENT_MAX_TIMESTAMPS] = {0};
+        size_t n = fine_timestamps(&c, &f, 0, ticks_ns[k], 48, 12345U, ts);
+        sent_frame_t out;
+        sent_decode_status_t st = SENT_DECODE_SYNC_ERROR;
+        TEST_ASSERT_TRUE(sent_decode_from_timestamps(&c, ts, n, 48, &out, &st));
+        TEST_ASSERT_EQ(st, SENT_DECODE_OK);
+        TEST_ASSERT_EQ(out.status, 0xA);
+        for (uint8_t i = 0; i < 6; ++i) TEST_ASSERT_EQ(out.data_nibbles[i], f.data_nibbles[i]);
+        TEST_ASSERT_EQ(out.tick_x10_us, (uint16_t)((ticks_ns[k] + 50U) / 100U));
+    }
+}
+
+static void test_decode_counter_wraparound(void) {
+    sent_config_t c = make_config(6);
+    sent_frame_t f = make_frame(&c);
+    uint32_t ts[SENT_MAX_TIMESTAMPS] = {0};
+    /* start 2000 counts before the 32-bit counter wraps */
+    size_t n = fine_timestamps(&c, &f, 0, 3000, 48, 0xFFFFFFFFU - 2000U, ts);
+    sent_frame_t out;
+    sent_decode_status_t st = SENT_DECODE_SYNC_ERROR;
+    TEST_ASSERT_TRUE(sent_decode_from_timestamps(&c, ts, n, 48, &out, &st));
+    TEST_ASSERT_EQ(out.data_nibbles[5], f.data_nibbles[5]);
+}
+
+static void test_decode_long_pause_fine_resolution(void) {
+    /* 768-tick pause at a 90 µs tick: 3.3 million counts, more than 32 bits
+     * once multiplied by 56. */
+    sent_config_t c = make_config(6);
+    c.min_tick_x10_us = 20;
+    c.max_tick_x10_us = 1130;
+    sent_frame_t f = make_frame(&c);
+    uint32_t ts[SENT_MAX_TIMESTAMPS] = {0};
+    size_t n = fine_timestamps(&c, &f, 768, 90000, 48, 0, ts);
+    sent_frame_t out;
+    TEST_ASSERT_TRUE(sent_decode_from_timestamps(&c, ts, n, 48, &out, NULL));
+    TEST_ASSERT_TRUE(out.has_pause);
+    TEST_ASSERT_EQ(out.pause_ticks, 768);
+}
+
+static void test_decode_crc_error_reports_nibbles(void) {
+    sent_config_t c = make_config(6);
+    sent_frame_t f = make_frame(&c);
+    uint32_t ts[SENT_MAX_TIMESTAMPS] = {0};
+    size_t n = fine_timestamps(&c, &f, 0, 3000, 48, 0, ts);
+    c.crc_legacy = true;   /* decode with a different CRC than it was built with */
+    sent_frame_t out;
+    sent_decode_status_t st = SENT_DECODE_OK;
+    bool ok = sent_decode_from_timestamps(&c, ts, n, 48, &out, &st);
+    if (!ok) {
+        TEST_ASSERT_EQ(st, SENT_DECODE_CRC_ERROR);
+        TEST_ASSERT_EQ(out.data_nibbles_count, 6);
+        for (uint8_t i = 0; i < 6; ++i) TEST_ASSERT_EQ(out.data_nibbles[i], f.data_nibbles[i]);
+    }
+    TEST_ASSERT_FALSE(sent_decode_from_timestamps(&c, ts, n, 0, &out, &st));   /* zero resolution */
+}
+
+static void test_decode_legacy_crc_roundtrip(void) {
+    sent_config_t c = make_config(6);
+    c.crc_legacy = true;
+    sent_frame_t f = make_frame(&c);
+    uint32_t ts[SENT_MAX_TIMESTAMPS] = {0};
+    size_t n = 0;
+    TEST_ASSERT_TRUE(encode_to_timestamps(&c, &f, 0, 30, ts, &n));
+    sent_frame_t out;
+    TEST_ASSERT_TRUE(sent_decode_from_timestamps_us(&c, ts, n, &out, NULL));
+    TEST_ASSERT_EQ(out.crc, sent_crc4_j2716_legacy(f.data_nibbles, 6, SENT_CRC_MODE_DATA_ONLY, 0));
+}
+
 void run_sent_decoder_tests(void);
 void run_sent_decoder_tests(void) {
     TEST_RUN(test_decode_roundtrip_no_pause);
@@ -391,4 +493,9 @@ void run_sent_decoder_tests(void) {
     TEST_RUN(test_decode_sync_above_max);
     TEST_RUN(test_decode_second_shape_error_skips_update);
     TEST_RUN(test_decode_failure_null_out_status);
+    TEST_RUN(test_decode_fine_resolution_off_nominal_tick);
+    TEST_RUN(test_decode_counter_wraparound);
+    TEST_RUN(test_decode_long_pause_fine_resolution);
+    TEST_RUN(test_decode_crc_error_reports_nibbles);
+    TEST_RUN(test_decode_legacy_crc_roundtrip);
 }

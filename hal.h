@@ -22,9 +22,11 @@ extern "C" {
 typedef bool (*sent_rx_start_fn)(void* context);
 /* Disable capture and discard buffered data. */
 typedef void (*sent_rx_stop_fn)(void* context);
-/* Dequeue one batch of falling-edge timestamps [us] from the driver buffer.
+/* Dequeue falling-edge timestamps from the driver buffer.  The unit is
+ * 1/ticks_per_us microseconds (see sent_rx_hal_t.ticks_per_us).  A backend may
+ * return frame-aligned batches or a raw, unaligned run of edges.
  * inout_timestamp_count: in = buffer capacity, out = actual timestamps written.
- * Returns true when a batch was available and copied. */
+ * Returns true when at least one timestamp was copied. */
 typedef bool (*sent_rx_poll_timestamps_fn)(void* context,
                                            uint32_t* out_timestamps_us,
                                            size_t* inout_timestamp_count);
@@ -59,6 +61,7 @@ typedef struct {
     sent_rx_poll_timestamps_fn poll_timestamps_us;
     sent_rx_set_data_nibbles_fn set_data_nibbles;   /* optional, NULL if not supported */
     sent_rx_set_sync_min_us_fn  set_sync_min_us;    /* optional, NULL if not supported */
+    uint32_t ticks_per_us;                          /* timestamp resolution [counts per us]; 0 means 1 */
 } sent_rx_hal_t;
 
 /* Generic TX HAL: function-pointer table populated by each backend. */
