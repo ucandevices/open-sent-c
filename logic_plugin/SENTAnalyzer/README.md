@@ -8,8 +8,10 @@ It finds the tick and the number of data nibbles by itself.
 
 Prebuilt `SentAnalyzer.dll` (Windows x64) and `libSentAnalyzer.so` (Linux x64)
 are attached to the
-[Logic 2 SENT analyzer release](https://github.com/ucandevices/SENTToUSB/releases/tag/logic2-sent-analyzer-v1.0.0)
-of SENTToUSB.  Put the file in a folder of its own and see Install below.
+[latest release](https://github.com/ucandevices/saleae-sent-analyzer/releases/latest)
+of [saleae-sent-analyzer](https://github.com/ucandevices/saleae-sent-analyzer),
+which is where this analyzer is maintained together with the Marketplace
+extension.  Put the file in a folder of its own and see Install below.
 On macOS, build it from source.
 
 ## Build (Windows)
