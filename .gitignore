@@ -39,5 +39,3 @@ Thumbs.db
 *.gcov
 coverage/
 
-# Decoder test program (logic_plugin/SENTAnalyzer/test)
-build-test/

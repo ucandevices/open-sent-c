@@ -12,7 +12,7 @@ ship in `implementation/`.
 ```
 *.h                  public API headers
 implementation/      sources, HAL ports, tests
-logic_plugin/        Saleae Logic 2 decoder
+logic_plugin/        Saleae Logic 2 links and standalone capture decoders
 ```
 
 ## Public API
@@ -207,10 +207,10 @@ uploads a `coverage` artifact (txt + Cobertura XML, 90-day retention).
 
 ## Logic 2 decoder
 
+The SENT decoders for Saleae Logic 2 (Marketplace extension and C++ low
+level analyzer) are in
+[saleae-sent-analyzer](https://github.com/ucandevices/saleae-sent-analyzer).
 `logic_plugin/decode_sent_sal.py` decodes a `.sal` capture standalone.
-`logic_plugin/SENT/` is a Logic 2 HLA — stack it on an Async Serial
-analyzer (10 Mbaud, 8 bits, non-inverted) on the SENT channel, capture
-at ≥ 10 MHz.
 
 ## License
 
