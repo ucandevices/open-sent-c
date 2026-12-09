@@ -1,232 +1,263 @@
 """
-SENT Protocol High Level Analyzer for Logic 2 (SAE J2716).
+SENT (SAE J2716) High Level Analyzer for Saleae Logic 2.
 
-Input : any LLA that produces frames whose start_time equals a SENT
-        falling edge  (Async Serial at high baud works; UARTAnalyzer
-        also works).  Only the *timestamps* of the LLA frames are used.
+Input
+-----
+Any low-level analyzer that emits a frame on every SENT falling edge on the
+SENT channel.  Only frame.start_time is used.  Async Serial on the SENT
+channel works (see the README.md next to this folder for the bit rate);
+frames that start on a rising edge, or several frames per edge, are dropped
+by the glitch filter.
 
 Settings
 --------
-tick_us       : nominal tick period in µs (default 3.0 for MLX90377)
-num_nibbles   : data nibbles per frame (default 6)
-crc_mode      : "DATA_ONLY" or "STATUS_AND_DATA"
-crc_seed      : "0x03 (APR2016)" or "0x05 (legacy)"
-
-Frame types emitted
--------------------
-"sync"   : sync interval detected
-"nibble" : one decoded nibble (status or data)
-"frame"  : complete decoded SENT frame with all nibbles and CRC result
-"error"  : CRC mismatch or out-of-range nibble
+CRC covers    : data nibbles only, or status + data nibbles
+CRC type      : 0x03 seed (J2716 APR2016 recommended), 0x05 seed (field
+                variant some sensors use), or the J2716 legacy CRC (FEB2008)
+Data nibbles  : data nibbles per message (1-8)
+Show          : "Messages" - one frame per SENT message (fast)
+                "Messages and nibbles" - sync, status, data, CRC and pause
+                frames per message (about 10x more frames, slower)
+Tick period   : nominal tick in microseconds (3.0 for most sensors)
 
 Algorithm
 ---------
-Consecutive falling-edge timestamps give *intervals*.
-  interval_ticks = round(interval_us / tick_us)
-  sync  : 56 ticks  (tolerance ±35%)  → 36..75 ticks
-  nibble: 12..27 ticks (value = ticks - 12)
+Consecutive falling edges give intervals.  An interval of 56 ticks +-35 %
+(nominal tick) is a sync pulse; the tick is re-measured from every sync and
+used for the nibbles of that message (12..27 ticks -> value 0..15).  After
+the CRC nibble the next interval is either a sync or a pause pulse.  A
+pause pulse that happens to fall in the sync window is corrected by the
+real sync that follows it.
 
-The gap filter rejects intervals shorter than GAP_MIN_TICKS = 10 ticks.
-These arise from the Async Serial LLA re-detecting edges on the SENT
-HIGH-to-LOW pulse (which is only ~3 ticks wide).  Any interval >= 56*0.65
-ticks is treated as sync/pause and resets the state machine.
+Logic 2 can freeze when an HLA returns overlapping frames, so every frame
+returned here starts at or after the end of the previous one.  A message is
+only reported once its CRC nibble has arrived; partial messages at the end
+of a capture are not shown.
 
-State machine: WAIT_SYNC -> STATUS -> DATA*N -> CRC -> (emit frame) -> STATUS...
-
-NOTE: capture the SENT signal at >= 10 MHz for reliable decoding.
-At 500 kHz the 2 us quantization (~0.67 tick) causes frequent nibble
-rounding errors; this is a hardware limitation, not a decoder bug.
+NOTE: capture at >= 10 MS/s.  At 500 kS/s the 2 us quantization is 2/3 of
+a 3 us tick and many nibbles round to the wrong value.
 """
 
 from saleae.analyzers import HighLevelAnalyzer, AnalyzerFrame, NumberSetting, ChoicesSetting
 
-# SAE J2716 CRC-4 LUT, poly = 0x0D
-_CRC_LUT = [0, 13, 7, 10, 14, 3, 9, 4, 1, 12, 6, 11, 15, 2, 8, 5]
+# SAE J2716 CRC-4 table, polynomial x^4 + x^3 + x^2 + 1: T[x] = 4 shifts of x.
+_CRC_LUT = (0, 13, 7, 10, 14, 3, 9, 4, 1, 12, 6, 11, 15, 2, 8, 5)
+_HEX = "0123456789ABCDEF"
 
-def _crc4(nibbles, status_nibble, mode, seed):
-    """Compute SAE J2716 CRC-4.
+# Choice strings are stored in saved sessions: do not rename the first two.
+_CRC_SEED_03 = "0x03 (APR2016)"
+_CRC_SEED_05 = "0x05 (legacy)"            # field variant, not the J2716 legacy CRC
+_CRC_LEGACY = "J2716 legacy CRC (FEB2008)"
 
-    nibbles       : list of data nibble values (0-15)
-    status_nibble : status nibble value (0-15)
-    mode          : "DATA_ONLY" or "STATUS_AND_DATA"
-    seed          : integer seed (3 or 5)
-    """
+_SHOW_MESSAGES = "Messages"
+_SHOW_NIBBLES = "Messages and nibbles"
+
+_SYNC_TICKS = 56
+_SYNC_TOL = 0.35            # sync window around the nominal tick
+_NIBBLE_LO = 11.5           # round(ticks) must be 12..27
+_NIBBLE_HI = 27.5
+_PAUSE_MAX_TICKS = 768
+_GLITCH_TICKS = 8.0         # shorter intervals are extra LLA frames, not SENT edges
+
+_WAIT_SYNC = 0
+_IN_MESSAGE = 1
+_AFTER_MESSAGE = 2
+
+
+def crc4(status, data, with_status, seed):
+    """J2716 CRC-4 (crc = T[crc ^ nibble]); seed 3 gives the recommended CRC."""
     crc = seed
-    if mode == "STATUS_AND_DATA":
-        crc = _CRC_LUT[crc ^ (status_nibble & 0xF)]
-    for n in nibbles:
-        crc = _CRC_LUT[crc ^ (n & 0xF)]
+    if with_status:
+        crc = _CRC_LUT[crc ^ status]
+    for n in data:
+        crc = _CRC_LUT[crc ^ n]
     return crc
 
 
-# Tick tolerance: SAE J2716 allows ±25%; we use ±35% to be robust.
-_SYNC_TICKS       = 56
-_SYNC_MIN_TICKS   = int(_SYNC_TICKS * 0.65)   # 36
-_SYNC_MAX_TICKS   = int(_SYNC_TICKS * 1.35)   # 75
-_NIBBLE_MIN_TICKS = 12
-_NIBBLE_MAX_TICKS = 27
-_GAP_MIN_TICKS    = 10   # intervals shorter than this are Async-Serial glitches
+def crc4_legacy(status, data, with_status):
+    """J2716 legacy CRC-4 (5.4.2.1): seed 0101, crc = T[crc] ^ nibble."""
+    crc = 5
+    if with_status:
+        crc = _CRC_LUT[crc] ^ status
+    for n in data:
+        crc = _CRC_LUT[crc] ^ n
+    return crc
+
+
+def _hex(values):
+    return "".join([_HEX[v] for v in values])
 
 
 class SentAnalyzer(HighLevelAnalyzer):
 
-    # ── Settings ──────────────────────────────────────────────────────────────
-    tick_us     = NumberSetting(min_value=0.5, max_value=100.0)
-    num_nibbles = NumberSetting(min_value=1,   max_value=8)
-    crc_mode    = ChoicesSetting(choices=("DATA_ONLY", "STATUS_AND_DATA"))
-    crc_seed    = ChoicesSetting(choices=("0x03 (APR2016)", "0x05 (legacy)"))
+    crc_mode = ChoicesSetting(label="CRC covers", choices=("DATA_ONLY", "STATUS_AND_DATA"))
+    crc_seed = ChoicesSetting(label="CRC type", choices=(_CRC_SEED_03, _CRC_SEED_05, _CRC_LEGACY))
+    display = ChoicesSetting(label="Show", choices=(_SHOW_MESSAGES, _SHOW_NIBBLES))
+    num_nibbles = NumberSetting(label="Data nibbles", min_value=1, max_value=8)
+    tick_us = NumberSetting(label="Tick period [us]", min_value=0.5, max_value=100.0)
 
-    # Frame types → result columns shown in Logic 2
     result_types = {
-        "sync":   {"format": "SYNC tick={{data.tick_us}}µs"},
-        "nibble": {"format": "{{data.kind}}[{{data.index}}]=0x{{data.value}}"},
-        "frame":  {"format": "SENT {{data.status}} | {{data.data}} | CRC={{data.crc_result}}"},
-        "error":  {"format": "ERR {{data.reason}}"},
+        "sent":      {"format": "S={{data.status}} D={{data.data}} CRC={{data.crc}}"},
+        "crc_error": {"format": "CRC ERR S={{data.status}} D={{data.data}} CRC={{data.crc}} calc={{data.crc_calc}}"},
+        "error":     {"format": "ERR {{data.reason}}"},
+        "sync":      {"format": "SYNC {{data.tick_us}}us"},
+        "nibble":    {"format": "{{data.field}}={{data.value}}"},
+        "bad_crc":   {"format": "CRC={{data.value}} ERR calc={{data.crc_calc}}"},
+        "pause":     {"format": "PAUSE {{data.ticks}}"},
     }
 
-    # ── Internal state ─────────────────────────────────────────────────────────
-    _STATE_WAIT_SYNC = 0
-    _STATE_STATUS    = 1
-    _STATE_DATA      = 2
-    _STATE_CRC       = 3
-
     def __init__(self):
-        self._seed  = 3   # resolved in first decode
-        self._state = self._STATE_WAIT_SYNC
-        self._sync_start  = None   # start_time of sync edge
-        self._sync_end    = None   # start_time of first edge after sync
-        self._tick_us     = None   # learned from sync interval
-        self._status      = None
-        self._data        = []
-        self._nibble_starts = []   # start_time of each nibble edge
-        self._prev_time   = None   # start_time of last accepted edge
+        # Settings are read once here: decode() runs for every SENT edge.
+        tick_s = float(self.tick_us) * 1e-6
+        self._sync_lo = _SYNC_TICKS * tick_s * (1.0 - _SYNC_TOL)
+        self._sync_hi = _SYNC_TICKS * tick_s * (1.0 + _SYNC_TOL)
+        self._n_data = int(round(float(self.num_nibbles)))
+        self._n_total = self._n_data + 2              # status + data + CRC
+        self._with_status = self.crc_mode == "STATUS_AND_DATA"
+        self._legacy = self.crc_seed == _CRC_LEGACY
+        self._seed = 5 if self.crc_seed == _CRC_SEED_05 else 3
+        self._show_nibbles = self.display == _SHOW_NIBBLES
 
-    # ── Logic 2 callback ──────────────────────────────────────────────────────
+        self._state = _WAIT_SYNC
+        self._prev = None            # last accepted falling edge
+        self._gap_s = _GLITCH_TICKS * tick_s
+        self._tick_s = tick_s        # measured tick of the current/last message
+        self._inv_tick = 1.0 / tick_s
+        self._edges = []             # [sync start, sync end, nibble ends...]
+        self._values = []            # status, data..., CRC
+        self._after_message = False
+        self._msg_inv_tick = self._inv_tick  # tick of the last complete message
+
+    # ── Logic 2 callback ─────────────────────────────────────────────────────
     def decode(self, frame: AnalyzerFrame):
-        """Called once per LLA frame.  We use frame.start_time as the
-        falling-edge timestamp.
-        """
         t = frame.start_time
-        outputs = []
+        prev = self._prev
+        if prev is None:
+            self._prev = t
+            return None
 
-        if self._prev_time is None:
-            self._prev_time = t
-            return outputs
+        dt = float(t - prev)
+        if dt < self._gap_s:
+            # Second LLA frame on the same pulse (or rising edge): keep the
+            # previous falling edge as the reference.
+            return None
+        self._prev = t
 
-        interval_s  = float(t - self._prev_time)
-        interval_us = interval_s * 1e6
+        if self._state == _IN_MESSAGE:
+            ticks = dt * self._inv_tick
+            if _NIBBLE_LO <= ticks < _NIBBLE_HI:
+                values = self._values
+                values.append(int(ticks + 0.5) - 12)
+                self._edges.append(t)
+                if len(values) == self._n_total:
+                    return self._finish_message(t)
+                return None
+            if self._sync_lo <= dt <= self._sync_hi:
+                if self._values:
+                    out = self._abort(prev, None, "message cut short by sync")
+                elif self._show_nibbles and self._after_message:
+                    # The previous "sync" was a pause pulse as long as a sync.
+                    # Count it in the previous message's tick.
+                    edges = self._edges
+                    ticks = float(edges[1] - edges[0]) * self._msg_inv_tick
+                    out = AnalyzerFrame("pause", edges[0], edges[1], {"ticks": int(ticks + 0.5)})
+                else:
+                    out = None
+                self._start_message(prev, t, dt, False)
+                return out
+            if dt > self._sync_hi:
+                return self._abort(prev, None, "no edge for %.0f ticks" % ticks)
+            return self._abort(prev, t, "interval of %.1f ticks" % ticks)
 
-        # Seed from settings (resolved once)
-        seed = 3 if "03" in self.crc_seed else 5
+        if self._sync_lo <= dt <= self._sync_hi:
+            self._start_message(prev, t, dt, self._state == _AFTER_MESSAGE)
+            return None
 
-        # Nominal tick from settings; will be refined after sync
-        nom_tick = float(self.tick_us)
-        ref_tick = self._tick_us if self._tick_us else nom_tick
+        if self._state == _AFTER_MESSAGE:
+            self._state = _WAIT_SYNC
+            if self._show_nibbles:
+                ticks = dt * self._inv_tick
+                if ticks < _PAUSE_MAX_TICKS + 0.5:
+                    return AnalyzerFrame("pause", prev, t, {"ticks": int(ticks + 0.5)})
+        return None
 
-        # Gap filter: ignore sub-threshold intervals (Async Serial glitches)
-        if interval_us < _GAP_MIN_TICKS * ref_tick:
-            # Do NOT advance _prev_time — the real next edge is still coming
-            return outputs
+    # ── helpers ──────────────────────────────────────────────────────────────
+    def _start_message(self, start, end, dt, after_message):
+        self._after_message = after_message   # "sync" may be a pause pulse
+        tick_s = dt / _SYNC_TICKS
+        self._tick_s = tick_s
+        self._inv_tick = 1.0 / tick_s
+        self._gap_s = _GLITCH_TICKS * tick_s
+        self._edges = [start, end]
+        self._values = []
+        self._state = _IN_MESSAGE
 
-        sync_start_time = self._prev_time   # save before overwriting
-        self._prev_time = t
+    def _finish_message(self, end):
+        values = self._values
+        status = values[0]
+        data = values[1:-1]
+        crc_rx = values[-1]
+        if self._legacy:
+            crc_calc = crc4_legacy(status, data, self._with_status)
+        else:
+            crc_calc = crc4(status, data, self._with_status, self._seed)
+        crc_ok = crc_rx == crc_calc
+        self._state = _AFTER_MESSAGE
+        self._msg_inv_tick = self._inv_tick
 
-        ticks = interval_us / ref_tick
+        fields = {
+            "status": _HEX[status],
+            "data": _hex(data),
+            "crc": _HEX[crc_rx],
+            "tick_us": round(self._tick_s * 1e6, 3),
+        }
+        if not crc_ok:
+            fields["crc_calc"] = _HEX[crc_calc]
 
-        # ── Sync / reset detection ─────────────────────────────────────────
-        if _SYNC_MIN_TICKS <= round(ticks) <= _SYNC_MAX_TICKS:
-            # Commit learned tick from actual sync interval
-            self._tick_us = interval_us / _SYNC_TICKS
-            self._sync_start = sync_start_time  # edge that started this interval
-            self._sync_end   = t
-            self._state      = self._STATE_STATUS
-            self._status     = None
-            self._data       = []
-            self._nibble_starts = []
-            outputs.append(AnalyzerFrame(
-                "sync",
-                self._sync_start,
-                t,
-                {"tick_us": f"{self._tick_us:.3f}"}
-            ))
-            return outputs
+        if not self._show_nibbles:
+            return AnalyzerFrame("sent" if crc_ok else "crc_error", self._edges[0], end, fields)
 
-        # Long interval that is NOT in sync range: treat as pause/reset
-        if ticks > _SYNC_MAX_TICKS:
-            self._state  = self._STATE_WAIT_SYNC
-            self._tick_us = None
-            return outputs
+        out = self._nibble_frames(len(values) - 1)
+        last = self._edges[-2]
+        if crc_ok:
+            out.append(AnalyzerFrame("nibble", last, end, {"field": "CRC", "value": _HEX[crc_rx]}))
+        else:
+            out.append(AnalyzerFrame("bad_crc", last, end, {"field": "CRC", "value": _HEX[crc_rx],
+                                                            "crc_calc": _HEX[crc_calc]}))
+        # The sync frame carries the whole message for the data table.
+        out[0].data.update(fields)
+        return out
 
-        # ── Nibble decoding ────────────────────────────────────────────────
-        if self._state == self._STATE_WAIT_SYNC:
-            return outputs
+    def _nibble_frames(self, count):
+        """Frames for the sync and the first `count` nibbles of the message."""
+        edges = self._edges
+        values = self._values
+        out = [AnalyzerFrame("sync", edges[0], edges[1],
+                             {"tick_us": round(self._tick_s * 1e6, 3)})]
+        n_data = self._n_data
+        for i in range(count):
+            if i == 0:
+                name = "S"
+            elif i <= n_data:
+                name = "D%d" % i
+            else:
+                name = "CRC"
+            out.append(AnalyzerFrame("nibble", edges[i + 1], edges[i + 2],
+                                     {"field": name, "value": _HEX[values[i]]}))
+        return out
 
-        nibble_ticks = round(ticks)
-        if not (_NIBBLE_MIN_TICKS <= nibble_ticks <= _NIBBLE_MAX_TICKS):
-            outputs.append(AnalyzerFrame(
-                "error",
-                sync_start_time,
-                t,
-                {"reason": f"ticks={nibble_ticks:.1f} out of range [12,27]"}
-            ))
-            self._state = self._STATE_WAIT_SYNC
-            return outputs
-
-        value = nibble_ticks - 12
-        edge_start = sync_start_time   # start of this nibble's interval
-
-        if self._state == self._STATE_STATUS:
-            self._status = value
-            outputs.append(AnalyzerFrame(
-                "nibble", edge_start, t,
-                {"kind": "ST", "index": 0, "value": f"{value:X}"}
-            ))
-            self._state = self._STATE_DATA
-
-        elif self._state == self._STATE_DATA:
-            idx = len(self._data)
-            self._data.append(value)
-            outputs.append(AnalyzerFrame(
-                "nibble", edge_start, t,
-                {"kind": "D", "index": idx, "value": f"{value:X}"}
-            ))
-            if len(self._data) >= int(self.num_nibbles):
-                self._state = self._STATE_CRC
-
-        elif self._state == self._STATE_CRC:
-            crc_recv = value
-            crc_calc = _crc4(
-                self._data,
-                self._status if self._status is not None else 0,
-                self.crc_mode,
-                seed,
-            )
-            crc_ok = (crc_recv == crc_calc)
-            outputs.append(AnalyzerFrame(
-                "nibble", edge_start, t,
-                {"kind": "CRC", "index": int(self.num_nibbles) + 1,
-                 "value": f"{crc_recv:X}"}
-            ))
-
-            data_str  = "".join(f"{d:X}" for d in self._data)
-            crc_label = "OK" if crc_ok else f"ERR(calc={crc_calc:X})"
-            frame_type = "frame" if crc_ok else "error"
-
-            outputs.append(AnalyzerFrame(
-                frame_type,
-                self._sync_end if self._sync_end else edge_start,
-                t,
-                {
-                    "status":     f"{self._status:X}" if self._status is not None else "?",
-                    "data":       data_str,
-                    "crc_result": crc_label,
-                    "reason":     f"CRC mismatch recv={crc_recv:X} calc={crc_calc:X}" if not crc_ok else "",
-                }
-            ))
-
-            # Ready for next frame's status nibble
-            self._state  = self._STATE_STATUS
-            self._status = None
-            self._data   = []
-
-        return outputs
+    def _abort(self, prev, bad_end, reason):
+        """Drop the current message and report why, without overlapping
+        anything already returned.  The error covers the message so far and
+        the bad interval prev..bad_end; pass bad_end=None to leave the bad
+        interval out (a new sync or a long idle line)."""
+        self._state = _WAIT_SYNC
+        if not self._show_nibbles:
+            end = prev if bad_end is None else bad_end
+            return AnalyzerFrame("error", self._edges[0], end, {"reason": reason})
+        out = self._nibble_frames(len(self._values))
+        if bad_end is None:
+            out[-1].data["error"] = reason
+        else:
+            out.append(AnalyzerFrame("error", prev, bad_end, {"reason": reason}))
+        return out
