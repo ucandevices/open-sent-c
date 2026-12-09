@@ -9,8 +9,8 @@ tick and nibble count found automatically) see the C++ low level analyzer in
 ## Install
 
 The same decoder is on the Logic 2 Marketplace as **SENT Protocol (SAE
-J2716)** (Extensions panel → search "SENT"), from
-[saleae-sent-analyzer](https://github.com/ucandevices/saleae-sent-analyzer).
+J2716)** (Extensions panel → search "SENT"), published from the root of
+[SENTToUSB](https://github.com/ucandevices/SENTToUSB#saleae-logic-2-sent-decoders).
 That version has renamed setting choices and CRC over status and data as
 the default.
 
