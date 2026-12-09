@@ -4,6 +4,14 @@ A C++ analyzer (Saleae Analyzer SDK) that decodes SAE J2716 SENT straight
 from the digital channel: no Async Serial or other input analyzer needed.
 It finds the tick and the number of data nibbles by itself.
 
+## Download
+
+Prebuilt `SentAnalyzer.dll` (Windows x64) and `libSentAnalyzer.so` (Linux x64)
+are attached to the
+[Logic 2 SENT analyzer release](https://github.com/ucandevices/SENTToUSB/releases/tag/logic2-sent-analyzer-v1.0.0)
+of SENTToUSB.  Put the file in a folder of its own and see Install below.
+On macOS, build it from source.
+
 ## Build (Windows)
 
 Needs Visual Studio 2022 or its Build Tools with the C++ workload, and git
