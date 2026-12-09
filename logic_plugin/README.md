@@ -2,6 +2,10 @@
 
 `SENT/` is a Logic 2 High Level Analyzer (HLA) that decodes SAE J2716 SENT.
 
+For a faster decoder that reads the channel directly (no Async Serial input,
+tick and nibble count found automatically) see the C++ low level analyzer in
+[`SENTAnalyzer/`](SENTAnalyzer/README.md).
+
 ## Install
 
 Logic 2 → Extensions panel → **⋮ → Load Existing Extension…** → pick
