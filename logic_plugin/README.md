@@ -8,7 +8,13 @@ tick and nibble count found automatically) see the C++ low level analyzer in
 
 ## Install
 
-Logic 2 → Extensions panel → **⋮ → Load Existing Extension…** → pick
+The same decoder is on the Logic 2 Marketplace as **SENT Protocol (SAE
+J2716)** (Extensions panel → search "SENT"), from
+[saleae-sent-analyzer](https://github.com/ucandevices/saleae-sent-analyzer).
+That version has renamed setting choices and CRC over status and data as
+the default.
+
+To use this folder instead: Logic 2 → Extensions panel → **⋮ → Load Existing Extension…** → pick
 `SENT/extension.json` from this folder.  Logic 2 keeps a path to the folder,
 so edits to `SENT.py` take effect after **Reload** in the Extensions panel.
 
