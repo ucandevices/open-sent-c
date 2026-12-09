@@ -1,7 +1,8 @@
 {
-    "version": "0.0.1",
+    "version": "0.2.0",
     "apiVersion": "1.0.0",
     "author": "SENTToUSB",
+    "description": "SENT (SAE J2716) decoder: one frame per message, optional nibble view",
     "name": "SENT Protocol (SAE J2716)",
     "extensions": {
         "SentAnalyzer": {
